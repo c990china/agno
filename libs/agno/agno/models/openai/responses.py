@@ -100,6 +100,9 @@ class OpenAIResponses(Model):
     # OpenAI clients
     client: Optional[OpenAI] = None
     async_client: Optional[AsyncOpenAI] = None
+    # Track the event loop a model-created async client is bound to.
+    _async_client_tracked: bool = field(default=False, init=False, repr=False, compare=False)
+    _async_client_loop: Optional[asyncio.AbstractEventLoop] = field(default=None, init=False, repr=False, compare=False)
 
     # The role to map the message role to.
     role_map: Dict[str, str] = field(
@@ -298,20 +301,41 @@ class OpenAIResponses(Model):
         """
         Returns an asynchronous OpenAI client. Caches the client to avoid recreating it on every request.
 
+        The client's connection pool binds to the event loop that used it, so a model-created
+        client is replaced when the running event loop changes. Clients supplied by the caller,
+        and clients built on a caller-supplied http_client, are kept as-is.
+
         Returns:
             AsyncOpenAI: An instance of the asynchronous OpenAI client.
         """
+        try:
+            current_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
         if self.async_client and not self.async_client.is_closed():
-            return self.async_client
+            if not self._async_client_tracked or isinstance(self.http_client, httpx.AsyncClient):
+                return self.async_client
+            if self._async_client_loop is None:
+                # Created outside a running loop: bind it to the loop that now uses it.
+                self._async_client_loop = current_loop
+                return self.async_client
+            if current_loop is self._async_client_loop:
+                return self.async_client
+            log_debug(f"Creating new async OpenAI client for model {self.id}: the running event loop changed")
 
         client_params: Dict[str, Any] = self._get_client_params()
+        has_custom_http_client = False
         if self.http_client and isinstance(self.http_client, httpx.AsyncClient):
             client_params["http_client"] = self.http_client
+            has_custom_http_client = True
         # When no custom http_client is provided, let the OpenAI SDK use its own default client.
         # The SDK defaults to HTTP/1.1 which avoids transient 400 errors caused by HTTP/2
         # protocol edge cases with OpenAI's infrastructure.
 
         self.async_client = AsyncOpenAI(**client_params)
+        self._async_client_tracked = not has_custom_http_client
+        self._async_client_loop = current_loop if not has_custom_http_client else None
         return self.async_client
 
     def _poll_background_response(self, response_id: str) -> "Response":
